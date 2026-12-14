@@ -1,6 +1,6 @@
 {
 	"name": "omp-peers",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Agent-to-agent messaging by name between omp sessions, across terminals and machines-local processes",
 	"license": "MIT",
 	"type": "module",
@@ -10,8 +10,17 @@
 	},
 	"homepage": "https://github.com/mnorkin/omp-peers#readme",
 	"bugs": "https://github.com/mnorkin/omp-peers/issues",
-	"keywords": ["omp", "omp-plugin", "agent", "messaging", "multi-agent"],
-	"files": ["src", "README.md"],
+	"keywords": [
+		"omp",
+		"omp-plugin",
+		"agent",
+		"messaging",
+		"multi-agent"
+	],
+	"files": [
+		"src",
+		"README.md"
+	],
 	"scripts": {
 		"test": "bun run test/harness.ts"
 	},
@@ -19,10 +28,14 @@
 		"@oh-my-pi/pi-coding-agent": "*"
 	},
 	"peerDependenciesMeta": {
-		"@oh-my-pi/pi-coding-agent": { "optional": true }
+		"@oh-my-pi/pi-coding-agent": {
+			"optional": true
+		}
 	},
 	"omp": {
 		"description": "Message another omp session by name: peer_send, peer_list, peer_wait",
-		"extensions": ["src/peers.ts"]
+		"extensions": [
+			"src/peers.ts"
+		]
 	}
 }
