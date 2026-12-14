@@ -1,6 +1,6 @@
 {
 	"name": "omp-peers",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Agent-to-agent messaging by name between omp sessions, across terminals and machines-local processes",
 	"license": "MIT",
 	"type": "module",
