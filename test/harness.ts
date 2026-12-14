@@ -7,10 +7,17 @@
  */
 import { Database } from "bun:sqlite";
 import * as os from "node:os";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import peers from "../src/peers.ts";
 
 const storeDir = process.env.OMP_PEERS_DIR || path.join(os.homedir(), ".omp", "run", "peers");
+
+/** Plain directories, outside any git repository, so each is a project of its own. */
+const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "peers-harness-")));
+const projA = path.join(scratch, "proj-a");
+const projB = path.join(scratch, "proj-b");
+for (const dir of [projA, projB]) fs.mkdirSync(dir);
 
 /** Stands in for the schema builder: the stub host never validates parameters. */
 const schemaStub: unknown = new Proxy(() => undefined, {
@@ -48,7 +55,7 @@ interface Instance {
 	ctx: unknown;
 }
 
-function instance(sessionName: string, sessionId: string): Instance {
+function instance(sessionName: string, sessionId: string, cwd = projA): Instance {
 	const self: Instance = {
 		tools: new Map(),
 		commands: new Map(),
@@ -61,7 +68,7 @@ function instance(sessionName: string, sessionId: string): Instance {
 	};
 	self.ctx = {
 		agent: { kind: "main", id: "Main", name: "main", depth: 0 },
-		cwd: `/tmp/${sessionName}`,
+		cwd,
 		isIdle: () => true,
 		sessionManager: {
 			getSessionId: () => sessionId,
@@ -179,10 +186,12 @@ const toExited = await call(alpha, "peer_send", { to: "beta-session", body: "x" 
 check("sending to an exited peer is refused", toExited.isError === true, textOf(toExited));
 
 // A crashed session never signs off: a dead pid or a stale heartbeat prunes it.
-const store = new Database(path.join(storeDir, "peers.db"));
-const addPeer = store.query("INSERT INTO peers (name, session_id, pid, cwd, seen_at) VALUES (?, ?, ?, ?, ?)");
-addPeer.run("ghost-dead-pid", "sess-ghost-1", 2_147_483_646, "/tmp/ghost", Date.now());
-addPeer.run("ghost-stale", "sess-ghost-2", process.pid, "/tmp/ghost", Date.now() - 60_000);
+const store = new Database(path.join(storeDir, "peers-v2.db"));
+const addPeer = store.query(
+	"INSERT INTO peers (project, name, session_id, pid, cwd, seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+);
+addPeer.run(projA, "ghost-dead-pid", "sess-ghost-1", 2_147_483_646, projA, Date.now());
+addPeer.run(projA, "ghost-stale", "sess-ghost-2", process.pid, projA, Date.now() - 60_000);
 const afterCrash = textOf(await call(alpha, "peer_list", {}));
 check("crashed peers are not listed", !afterCrash.includes("ghost"), afterCrash);
 const ghosts = store.query("SELECT count(*) AS n FROM peers WHERE name LIKE 'ghost%'").get() as { n: number };
@@ -219,7 +228,81 @@ check(
 	beta2.notices,
 );
 
-for (const inst of [alpha, impostor, beta2]) await stop(inst);
+// Projects: names are scoped to one, and another is reached as name@project.
+const otherAlpha = instance("alpha", "sess-b-alpha", projB);
+const tester = instance("tester", "sess-b-tester", projB);
+await start(otherAlpha);
+await start(tester);
+check(
+	"the same name can be held in another project",
+	textOf(await call(otherAlpha, "peer_list", {})).includes('answers to "alpha"'),
+);
+
+const scoped = textOf(await call(alpha, "peer_list", {}));
+check(
+	"peer_list shows only this project by default",
+	!scoped.includes("tester") && scoped.includes("2 more running in other projects"),
+	scoped,
+);
+const everyone = textOf(await call(alpha, "peer_list", { all: true }));
+check(
+	"peer_list all: true adds other projects as name@project",
+	everyone.includes("tester@proj-b") && everyone.includes("alpha@proj-b") && everyone.includes("- alpha (this session)"),
+	everyone,
+);
+
+await call(beta2, "peer_send", { to: "alpha", body: "bare name stays home" });
+await sleep(1400);
+check(
+	"a bare name reaches this project's holder only",
+	alpha.injected.some(m => m.includes("bare name stays home")) && otherAlpha.injected.length === 0,
+	{ alpha: alpha.injected, otherAlpha: otherAlpha.injected },
+);
+
+const bare = await call(alpha, "peer_send", { to: "tester", body: "x" });
+check(
+	"a bare name from another project is refused, naming the qualified one",
+	bare.isError === true && textOf(bare).includes('"tester@proj-b"'),
+	textOf(bare),
+);
+
+const crossed = await call(alpha, "peer_send", { to: "tester@proj-b", body: "hello from a" });
+await sleep(1400);
+check(
+	"name@project delivers across projects, and names the sender the same way",
+	crossed.isError !== true && tester.injected.some(m => m.includes('peer "alpha@proj-a"') && m.includes("hello from a")),
+	{ crossed: textOf(crossed), injected: tester.injected },
+);
+
+const reply = call(alpha, "peer_wait", { from: "tester@proj-b", timeout_sec: 10 });
+await sleep(50);
+await call(tester, "peer_send", { to: "alpha@proj-a", body: "reply from b" });
+const replied = textOf(await reply);
+check("a cross-project reply reaches peer_wait", replied.includes('From "tester@proj-b"') && replied.includes("reply from b"), replied);
+
+const byPath = await call(alpha, "peer_send", { to: `tester@${projB}`, body: "by path" });
+check("name@/path addresses a project by its directory", byPath.isError !== true, textOf(byPath));
+
+// A git repository is one project across its subdirectories and linked worktrees.
+const repo = path.join(scratch, "repo");
+const git = (...args: string[]) => Bun.spawnSync(["git", "-C", repo, ...args], { stderr: "ignore" });
+fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
+git("init", "-q");
+git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init");
+git("worktree", "add", "-q", path.join(scratch, "repo-wt"));
+const inSub = instance("in-sub", "sess-git-sub", path.join(repo, "sub"));
+const inWorktree = instance("in-worktree", "sess-git-wt", path.join(scratch, "repo-wt"));
+await start(inSub);
+await start(inWorktree);
+const gitList = textOf(await call(inSub, "peer_list", {}));
+check(
+	"a repository's subdirectory and worktree share one project",
+	gitList.includes('project "repo"') && gitList.includes("- in-worktree —"),
+	gitList,
+);
+
+for (const inst of [alpha, impostor, beta2, otherAlpha, tester, inSub, inWorktree]) await stop(inst);
+fs.rmSync(scratch, { recursive: true, force: true });
 
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
 process.exit(failures === 0 ? 0 : 1);
