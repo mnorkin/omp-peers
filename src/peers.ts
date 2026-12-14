@@ -49,6 +49,8 @@ const SPOOL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DELIVERED_TTL_MS = 24 * 60 * 60 * 1000;
 /** Upper bound on a `peer_wait`. */
 const MAX_WAIT_SEC = 900;
+/** Suffixes tried (`name-2` … `name-9`) when a derived name is held by another live session. */
+const DERIVED_NAME_TRIES = 9;
 /** The quoting fence a delivered body is wrapped in. */
 const FENCE = "----8<----";
 /**
@@ -383,19 +385,37 @@ export default function peers(pi: ExtensionAPI) {
 		}
 	}
 
-	/** The name this session answers to, in precedence order. */
-	function resolveName(ctx: ExtensionContext): string {
+	/**
+	 * The name this session answers to, in precedence order. chosen: the user set it (OMP_PEER_NAME, /peer-name);
+	 * otherwise it is derived from the title or the session id, and a suffix may stand in when it is taken.
+	 */
+	function resolveName(ctx: ExtensionContext): { name: string; chosen: boolean } {
 		const fromEnv = process.env.OMP_PEER_NAME;
-		if (fromEnv) return normalizeName(fromEnv);
+		if (fromEnv) return { name: normalizeName(fromEnv), chosen: true };
 		for (const entry of [...ctx.sessionManager.getBranch()].reverse()) {
 			const custom = entry as { type?: string; customType?: string; data?: PeerNameEntry };
 			if (custom.type === "custom" && custom.customType === "peer-name" && custom.data?.name) {
-				return normalizeName(custom.data.name);
+				return { name: normalizeName(custom.data.name), chosen: true };
 			}
 		}
 		const title = ctx.sessionManager.getSessionName();
-		if (title) return normalizeName(title);
-		return normalizeName(`${path.basename(ctx.cwd)}-${ctx.sessionManager.getSessionId().slice(0, 6)}`);
+		if (title) return { name: normalizeName(title), chosen: false };
+		// The id's tail, not its head: a UUIDv7 starts with its timestamp, so sessions started together share a prefix.
+		const id = ctx.sessionManager.getSessionId().replace(/-/g, "");
+		return { name: normalizeName(`${path.basename(ctx.cwd)}-${id.slice(-6)}`), chosen: false };
+	}
+
+	/** Claim at startup: a chosen name as is; a derived one, if held, as `name-2` … `name-9`. */
+	function claimAtStart(ctx: ExtensionContext): void {
+		const { name, chosen } = resolveName(ctx);
+		for (let n = 1; ; n++) {
+			try {
+				claim(n === 1 ? name : `${name.slice(0, 45)}-${n}`);
+				return;
+			} catch (error) {
+				if (chosen || n >= DERIVED_NAME_TRIES) throw error;
+			}
+		}
 	}
 
 	function header(): string {
@@ -431,14 +451,15 @@ export default function peers(pi: ExtensionAPI) {
 		myProject = resolveProject(ctx.cwd);
 		if (ctx.agent.kind !== "main") return;
 		gc();
-		try {
-			claim(resolveName(ctx));
-		} catch (error) {
-			pi.logger.warn("peers: could not claim a name", { error: String(error) });
-			return;
-		}
+		// The poll runs with or without a name: it is what heartbeats and delivers to a name claimed later with
+		// /peer-name, and it does nothing until there is one.
 		heartbeatDue = 0;
 		ctx.setInterval(poll, POLL_MS);
+		try {
+			claimAtStart(ctx);
+		} catch (error) {
+			pi.logger.warn("peers: could not claim a name", { error: String(error) });
+		}
 	});
 
 	pi.on("session_shutdown", async () => {

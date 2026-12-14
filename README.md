@@ -52,9 +52,12 @@ configure.
 | `/peer-name <name>` | Claim a name; it is remembered when the session is resumed |
 
 A session's name is, in order: `OMP_PEER_NAME`, a name claimed with
-`/peer-name`, the session title, then `<directory>-<session id>`. Names are
-lowercased and punctuation-folded, so a session titled "Release Notes" answers
-to `release-notes`.
+`/peer-name`, the session title, then `<directory>-<last 6 of the session id>`.
+Names are lowercased and punctuation-folded, so a session titled "Release
+Notes" answers to `release-notes`. When a title or id-derived name is held by
+another running session, the session takes `name-2` … `name-9` instead. A
+name you chose (`OMP_PEER_NAME`, `/peer-name`) is never suffixed: if it is
+taken, the session starts without a name and `/peer-name` gives it one.
 
 Ask the agent in plain language — "tell `release-notes` the migration landed",
 "ask `scraper` whether it finished and wait for the answer" — and it picks the

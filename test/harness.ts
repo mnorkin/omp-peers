@@ -228,6 +228,34 @@ check(
 	beta2.notices,
 );
 
+// Untitled sessions started together: UUIDv7 ids share their leading (timestamp) characters.
+const untitled1 = instance("", "01a27329-478e-77e9-90b3-0a00184f600d");
+const untitled2 = instance("", "01a27329-5547-7603-ade8-c21c6936cd27");
+await start(untitled1);
+await start(untitled2);
+const untitledList = textOf(await call(alpha, "peer_list", {}));
+check(
+	"untitled sessions started together get distinct names from their ids' random tails",
+	untitledList.includes("- proj-a-4f600d —") && untitledList.includes("- proj-a-36cd27 —"),
+	untitledList,
+);
+
+// The impostor above, titled "alpha" while alpha is live, fell back to a suffix rather than being unreachable.
+await call(beta2, "peer_send", { to: "alpha-2", body: "for the impostor" });
+await sleep(1400);
+check("a held title falls back to name-2, which receives mail", impostor.injected.some(m => m.includes("for the impostor")), impostor.injected);
+
+// A chosen name that is taken at startup leaves no name, but the session still polls: claiming one later works.
+const late = instance("", "sess-late");
+late.entries.push({ type: "custom", customType: "peer-name", data: { name: "alpha" } });
+await start(late);
+const lateList = textOf(await call(late, "peer_list", {}));
+check("a taken chosen name is not suffixed", lateList.includes("has no peer name") && !lateList.includes("alpha-3"), lateList);
+await late.commands.get("peer-name")?.handler("late-comer", late.ctx);
+await call(alpha, "peer_send", { to: "late-comer", body: "found you" });
+await sleep(1400);
+check("a name claimed after a failed start receives mail", late.injected.some(m => m.includes("found you")), late.injected);
+
 // Projects: names are scoped to one, and another is reached as name@project.
 const otherAlpha = instance("alpha", "sess-b-alpha", projB);
 const tester = instance("tester", "sess-b-tester", projB);
@@ -301,7 +329,7 @@ check(
 	gitList,
 );
 
-for (const inst of [alpha, impostor, beta2, otherAlpha, tester, inSub, inWorktree]) await stop(inst);
+for (const inst of [alpha, impostor, beta2, untitled1, untitled2, late, otherAlpha, tester, inSub, inWorktree]) await stop(inst);
 fs.rmSync(scratch, { recursive: true, force: true });
 
 console.log(failures === 0 ? "\nall checks passed" : `\n${failures} check(s) failed`);
