@@ -9,9 +9,11 @@
  * which starts a turn when the session is idle and injects at the next step
  * boundary when it is busy.
  *
- * Transport is SQLite in WAL mode rather than a socket per session: a peer that
- * is not running spools instead of failing, there is no socket lifecycle to
- * leak, and the store survives restarts. Poll interval is the delivery latency.
+ * Transport is SQLite in WAL mode rather than a socket per session: there is no
+ * socket lifecycle to leak, and a message survives a busy or briefly stalled
+ * recipient. Only running sessions are listed: one that exits removes its row,
+ * and a crashed one is pruned once its pid is gone or its heartbeat goes stale.
+ * Poll interval is the delivery latency.
  *
  * Trust boundary: the store is 0600 under the user's own ~/.omp. Any process
  * running as this user can therefore queue a message that wakes an agent with
@@ -27,11 +29,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
-/** A peer whose heartbeat is older than this is offline; sends to it spool. */
+/** A peer whose heartbeat is older than this is gone, and is pruned from the registry. */
 const PEER_STALE_MS = 45_000;
 /** Inbox poll, and so the delivery latency between two live sessions. */
 const POLL_MS = 1_000;
-/** Heartbeat write, kept well under PEER_STALE_MS so a busy session stays online. */
+/** Heartbeat write, kept well under PEER_STALE_MS so a busy session is not pruned. */
 const HEARTBEAT_MS = 10_000;
 /** Messages injected per poll, so a long spool cannot flood one turn. */
 const DELIVER_BATCH = 10;
@@ -41,8 +43,6 @@ const MAX_BODY_CHARS = 8_000;
 const SPOOL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** Delivered messages are kept this long, for `peer_list`'s history only. */
 const DELIVERED_TTL_MS = 24 * 60 * 60 * 1000;
-/** Peers whose heartbeat is this old are forgotten at startup. */
-const PEER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** Upper bound on a `peer_wait`. */
 const MAX_WAIT_SEC = 900;
 /** The quoting fence a delivered body is wrapped in. */
@@ -54,8 +54,6 @@ interface PeerRow {
 	pid: number;
 	cwd: string;
 	seen_at: number;
-	/** 0 once the session shut down cleanly; the row stays so the name keeps spooling. */
-	online: number;
 }
 
 interface MessageRow {
@@ -92,8 +90,7 @@ function openStore(): Database {
 			session_id TEXT NOT NULL,
 			pid INTEGER NOT NULL,
 			cwd TEXT NOT NULL,
-			seen_at INTEGER NOT NULL,
-			online INTEGER NOT NULL DEFAULT 1
+			seen_at INTEGER NOT NULL
 		);
 		CREATE TABLE IF NOT EXISTS messages (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -125,9 +122,8 @@ function normalizeName(raw: string): string {
 		.slice(0, 48);
 }
 
-/** Live when it has not signed off, its heartbeat is fresh, and its pid still exists. */
+/** Live when its heartbeat is fresh and its pid still exists. */
 function isOnline(peer: PeerRow, now: number): boolean {
-	if (peer.online === 0) return false;
 	if (now - peer.seen_at > PEER_STALE_MS) return false;
 	try {
 		process.kill(peer.pid, 0);
@@ -135,14 +131,6 @@ function isOnline(peer: PeerRow, now: number): boolean {
 	} catch {
 		return false;
 	}
-}
-
-function ago(timestamp: number, now: number): string {
-	const seconds = Math.max(0, Math.round((now - timestamp) / 1000));
-	if (seconds < 60) return `${seconds}s ago`;
-	if (seconds < 3600) return `${Math.round(seconds / 60)}m ago`;
-	if (seconds < 86_400) return `${Math.round(seconds / 3600)}h ago`;
-	return `${Math.round(seconds / 86_400)}d ago`;
 }
 
 /**
@@ -164,6 +152,7 @@ export default function peers(pi: ExtensionAPI) {
 	const db = openStore();
 
 	let myName: string | undefined;
+	let myCwd = "";
 	let sessionId = "";
 	let heartbeatDue = 0;
 	const waiters: Waiter[] = [];
@@ -182,12 +171,28 @@ export default function peers(pi: ExtensionAPI) {
 	const takeMessage = db.query<unknown, [string, number]>(
 		"UPDATE messages SET taken_by = ? WHERE id = ? AND taken_by IS NULL",
 	);
+	const deletePeer = db.query<unknown, [string, string]>("DELETE FROM peers WHERE name = ? AND session_id = ?");
+	const changes = (): number => db.query<{ n: number }, []>("SELECT changes() AS n").get()?.n ?? 0;
 
 	function gc(): void {
 		const now = Date.now();
 		db.run("DELETE FROM messages WHERE taken_by IS NULL AND sent_at < ?", [now - SPOOL_TTL_MS]);
 		db.run("DELETE FROM messages WHERE taken_by IS NOT NULL AND sent_at < ?", [now - DELIVERED_TTL_MS]);
-		db.run("DELETE FROM peers WHERE seen_at < ?", [now - PEER_TTL_MS]);
+	}
+
+	/**
+	 * The running peers. A crashed session never signs off, so whoever looks next
+	 * removes its row; the delete is keyed on the session too, so a name
+	 * reclaimed since the read is left alone.
+	 */
+	function livePeers(now: number): PeerRow[] {
+		const live: PeerRow[] = [];
+		for (const peer of selectPeers.all()) {
+			const self = peer.name === myName && peer.session_id === sessionId;
+			if (self || isOnline(peer, now)) live.push(peer);
+			else deletePeer.run(peer.name, peer.session_id);
+		}
+		return live;
 	}
 
 	/**
@@ -202,35 +207,33 @@ export default function peers(pi: ExtensionAPI) {
 				`Name "${name}" is held by a running session (pid ${holder.pid}, ${holder.cwd}). Pick another.`,
 			);
 		}
-		// A handle this session is leaving behind is removed, not left offline: mail
-		// spooled to it would never be read, since this session now polls the new one.
+		// A handle this session is leaving behind is removed: this session now polls the new one.
 		db.run("DELETE FROM peers WHERE session_id = ? AND name <> ?", [sessionId, name]);
 		db.run(
-			`INSERT INTO peers (name, session_id, pid, cwd, seen_at, online) VALUES (?, ?, ?, ?, ?, 1)
+			`INSERT INTO peers (name, session_id, pid, cwd, seen_at) VALUES (?, ?, ?, ?, ?)
 			 ON CONFLICT(name) DO UPDATE SET session_id = excluded.session_id, pid = excluded.pid,
-			   cwd = excluded.cwd, seen_at = excluded.seen_at, online = 1`,
+			   cwd = excluded.cwd, seen_at = excluded.seen_at`,
 			[name, sessionId, process.pid, cwd, now],
 		);
 		myName = name;
+		myCwd = cwd;
 		pi.logger.debug("peers: claimed name", { name, sessionId });
 	}
 
 	/**
-	 * Sign off without giving the name up: the row is what makes the name still
-	 * addressable, so a message sent while this session is away spools and is
-	 * delivered when it next starts. Another session may still claim the name,
-	 * since an offline peer never counts as the live holder.
+	 * Sign off by removing the row, so the name leaves the roster and is free to
+	 * claim. Mail already spooled to it stays, and reaches whoever claims it next.
 	 */
 	function release(): void {
 		if (!myName) return;
-		db.run("UPDATE peers SET online = 0 WHERE name = ? AND session_id = ?", [myName, sessionId]);
+		deletePeer.run(myName, sessionId);
 		myName = undefined;
 	}
 
 	/** Take a pending message exclusively; false when another reader won the race. */
 	function take(message: MessageRow): boolean {
 		takeMessage.run(sessionId, message.id);
-		return (db.query<{ n: number }, []>("SELECT changes() AS n").get()?.n ?? 0) > 0;
+		return changes() > 0;
 	}
 
 	function deliver(message: MessageRow): void {
@@ -258,8 +261,18 @@ export default function peers(pi: ExtensionAPI) {
 		if (!myName) return;
 		const now = Date.now();
 		if (now >= heartbeatDue) {
-			db.run("UPDATE peers SET seen_at = ? WHERE name = ? AND session_id = ?", [now, myName, sessionId]);
 			heartbeatDue = now + HEARTBEAT_MS;
+			db.run("UPDATE peers SET seen_at = ? WHERE name = ? AND session_id = ?", [now, myName, sessionId]);
+			// Pruned while stalled (a blocked event loop, a sleeping machine): register again.
+			if (changes() === 0) {
+				try {
+					claim(myName, myCwd);
+				} catch (error) {
+					pi.logger.warn("peers: lost the name while stalled", { error: String(error) });
+					myName = undefined;
+					return;
+				}
+			}
 		}
 		for (const message of selectPending.all(myName, DELIVER_BATCH)) {
 			if (take(message)) deliver(message);
@@ -281,15 +294,13 @@ export default function peers(pi: ExtensionAPI) {
 		return normalizeName(`${path.basename(ctx.cwd)}-${ctx.sessionManager.getSessionId().slice(0, 6)}`);
 	}
 
-	function roster(now: number): string[] {
-		const rows = selectPeers.all();
-		if (rows.length === 0) return ["No peers have ever registered."];
+	function roster(rows: PeerRow[]): string[] {
+		if (rows.length === 0) return ["No peers are running."];
 		return rows.map(peer => {
 			const pending = countPending.get(peer.name)?.n ?? 0;
-			const state = isOnline(peer, now) ? "online" : `offline (last seen ${ago(peer.seen_at, now)})`;
 			const self = peer.name === myName ? " (this session)" : "";
 			const spooled = pending > 0 ? `, ${pending} message(s) waiting` : "";
-			return `- ${peer.name}: ${state}${self} — ${peer.cwd}${spooled}`;
+			return `- ${peer.name}${self} — ${peer.cwd}${spooled}`;
 		});
 	}
 
@@ -318,7 +329,7 @@ export default function peers(pi: ExtensionAPI) {
 		name: "peer_send",
 		label: "Peer send",
 		description:
-			"Send a message to another omp agent by name, in this or another terminal. A running peer is woken with the message; an offline one receives it when it next starts. Use peer_list to see the names.",
+			"Send a message to another running omp agent by name, in this or another terminal. It is woken with the message. Use peer_list to see the names.",
 		parameters: z.object({
 			to: z.string().describe("Peer name, as peer_list reports it"),
 			body: z.string().describe("The message. Include everything the peer needs: it shares no context with you."),
@@ -340,31 +351,26 @@ export default function peers(pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
-			const now = Date.now();
-			const peer = selectPeer.get(to);
-			if (!peer) {
-				return {
-					content: [
-						{ type: "text", text: [`No peer named "${to}".`, ...roster(now)].join("\n") },
-					],
-					isError: true,
-				};
-			}
 			if (to === myName) {
 				return { content: [{ type: "text", text: "That name is this session." }], isError: true };
 			}
+			const now = Date.now();
+			const live = livePeers(now);
+			if (!live.some(peer => peer.name === to)) {
+				return {
+					content: [{ type: "text", text: [`No running peer named "${to}".`, ...roster(live)].join("\n") }],
+					isError: true,
+				};
+			}
 			insertMessage.run(to, myName ?? `session:${sessionId.slice(0, 8)}`, body, now);
-			const online = isOnline(peer, now);
 			return {
 				content: [
 					{
 						type: "text",
-						text: online
-							? `Delivered to "${to}" (online). It will reach the agent within a second; it answers on its own schedule, so call peer_wait if you need the reply now.`
-							: `"${to}" is not running (last seen ${ago(peer.seen_at, now)}). The message is spooled and will be delivered when it next starts.`,
+						text: `Delivered to "${to}". It will reach the agent within a second; it answers on its own schedule, so call peer_wait if you need the reply now.`,
 					},
 				],
-				details: { to, online, sentAt: now },
+				details: { to, sentAt: now },
 			};
 		},
 	});
@@ -372,16 +378,16 @@ export default function peers(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "peer_list",
 		label: "Peer list",
-		description: "List the omp agents reachable by name, which are running, and what is spooled for them.",
+		description: "List the running omp agents reachable by name, and what is waiting for them.",
 		parameters: z.object({}),
 		approval: "read",
 		loadMode: "essential",
 		async execute() {
-			const now = Date.now();
+			const live = livePeers(Date.now());
 			const header = myName ? `This session answers to "${myName}".` : "This session has no peer name.";
 			return {
-				content: [{ type: "text", text: [header, ...roster(now)].join("\n") }],
-				details: { self: myName, peers: selectPeers.all() },
+				content: [{ type: "text", text: [header, ...roster(live)].join("\n") }],
+				details: { self: myName, peers: live },
 			};
 		},
 	});
@@ -459,7 +465,7 @@ export default function peers(pi: ExtensionAPI) {
 	pi.registerCommand("peers", {
 		description: "Show the agents reachable by name",
 		handler: async (_args, ctx) => {
-			ctx.ui.notify([myName ? `You are "${myName}".` : "No peer name.", ...roster(Date.now())].join("\n"));
+			ctx.ui.notify([myName ? `You are "${myName}".` : "No peer name.", ...roster(livePeers(Date.now()))].join("\n"));
 		},
 	});
 

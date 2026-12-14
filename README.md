@@ -42,8 +42,8 @@ configure.
 
 | Tool | What it does |
 | --- | --- |
-| `peer_send {to, body}` | Message a session by name. A running peer has it within a second; one that is not running gets it when it next starts |
-| `peer_list` | Who is reachable, online or offline, and what is waiting for them |
+| `peer_send {to, body}` | Message a running session by name. It has the message within a second |
+| `peer_list` | The running sessions you can reach, and what is waiting for them |
 | `peer_wait {from?, timeout_sec?}` | Take the next incoming message as a tool result rather than being interrupted by it later. Use it after `peer_send` when you need the answer before continuing |
 
 | Command | What it does |
@@ -68,10 +68,11 @@ one as an aside at its next step boundary, so it never interrupts a tool batch
 mid-flight. If the recipient has a `peer_wait` outstanding, the message is
 returned to that call instead of being injected.
 
-A peer that is not running is not an error: the message is spooled and
-delivered when that session next starts, oldest first. A name whose session
-exited stays addressable; a name whose session is **live** cannot be claimed by
-anyone else, so mail is never silently rerouted.
+Only running sessions are listed. A session that exits removes itself from the
+roster; one that crashes is pruned as soon as its pid is gone or it misses
+heartbeats for forty-five seconds. Sending to a name that is not running is an
+error. A name held by a **live** session cannot be claimed by anyone else, so
+mail is never silently rerouted; once that session is gone the name is free.
 
 ## Security
 
@@ -97,7 +98,7 @@ markup the harness would read as its own. Bodies are capped at 8,000 characters.
 | `OMP_PEERS_DIR` | Where the store lives; point it somewhere scratch to test |
 
 Delivery latency is the poll interval, one second. Peers heartbeat every ten
-seconds and are considered offline after forty-five, or as soon as their
+seconds and are pruned after forty-five without one, or as soon as their
 recorded pid is gone. Undelivered messages are dropped after seven days,
 delivered ones after a day.
 
@@ -107,9 +108,9 @@ delivered ones after a day.
 OMP_PEERS_DIR=/tmp/peers-test bun run test/harness.ts
 ```
 
-It drives two extension instances against one store with stubbed host APIs:
-claiming, delivery, no double-delivery, the wait path, spool-and-drain
-ordering, rename, the name conflict, and every refusal. No model is called.
+It drives the extension against one store with stubbed host APIs: claiming,
+delivery, no double-delivery, the wait path, pruning of exited and crashed
+peers, rename, the name conflict, and every refusal. No model is called.
 
 ## License
 

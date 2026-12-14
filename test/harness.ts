@@ -5,7 +5,12 @@
  *
  *   OMP_PEERS_DIR=/tmp/peers-test bun run test/harness.ts
  */
+import { Database } from "bun:sqlite";
+import * as os from "node:os";
+import * as path from "node:path";
 import peers from "../src/peers.ts";
+
+const storeDir = process.env.OMP_PEERS_DIR || path.join(os.homedir(), ".omp", "run", "peers");
 
 /** Stands in for the schema builder: the stub host never validates parameters. */
 const schemaStub: unknown = new Proxy(() => undefined, {
@@ -164,18 +169,33 @@ await sleep(1400);
 check("a live name cannot be stolen", impostor.injected.length === 0, impostor.injected);
 check("mail still reaches the real holder", alpha.injected.some(m => m.includes("for the real alpha")), alpha.injected);
 
-// Offline peer: beta signs off, so a send to it spools instead of failing.
+// Mail queued before a peer exits is kept for whoever claims the name next.
+await call(alpha, "peer_send", { to: "beta-session", body: "while you were out" });
 await stop(beta);
-const spooled = await call(alpha, "peer_send", { to: "beta-session", body: "while you were out" });
-check("send to a departed peer spools", spooled.isError !== true && textOf(spooled).includes("spooled"), textOf(spooled));
 
-// Restarting beta picks the spool up, oldest first.
+const afterExit = textOf(await call(alpha, "peer_list", {}));
+check("an exited peer leaves the roster", !afterExit.includes("beta-session"), afterExit);
+const toExited = await call(alpha, "peer_send", { to: "beta-session", body: "x" });
+check("sending to an exited peer is refused", toExited.isError === true, textOf(toExited));
+
+// A crashed session never signs off: a dead pid or a stale heartbeat prunes it.
+const store = new Database(path.join(storeDir, "peers.db"));
+const addPeer = store.query("INSERT INTO peers (name, session_id, pid, cwd, seen_at) VALUES (?, ?, ?, ?, ?)");
+addPeer.run("ghost-dead-pid", "sess-ghost-1", 2_147_483_646, "/tmp/ghost", Date.now());
+addPeer.run("ghost-stale", "sess-ghost-2", process.pid, "/tmp/ghost", Date.now() - 60_000);
+const afterCrash = textOf(await call(alpha, "peer_list", {}));
+check("crashed peers are not listed", !afterCrash.includes("ghost"), afterCrash);
+const ghosts = store.query("SELECT count(*) AS n FROM peers WHERE name LIKE 'ghost%'").get() as { n: number };
+check("crashed peers are removed from the store", ghosts.n === 0, ghosts);
+store.close();
+
+// Restarting beta claims the name again and picks the queued mail up, oldest first.
 const beta2 = instance("Beta Session", "sess-beta-2");
 await start(beta2);
 await call(alpha, "peer_send", { to: "beta-session", body: "welcome back" });
 await sleep(1400);
 check(
-	"a restarted peer drains its spool, in order",
+	"a restarted peer drains mail queued before it exited, in order",
 	beta2.injected.length === 2 &&
 		beta2.injected[0]!.includes("while you were out") &&
 		beta2.injected[1]!.includes("welcome back"),
